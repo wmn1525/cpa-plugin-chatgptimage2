@@ -56,6 +56,8 @@ class WebImageBackend:
         options: dict[str, Any] = {"impersonate": "chrome110", "verify": True}
         if proxy_url:
             options["proxy"] = proxy_url
+        self._session_options = dict(options)
+        self._cf_cookies = cf_cookies
         self.session = requests.Session(**options)
         self.control.register(self.session)
         self.session.headers.update({
@@ -300,13 +302,38 @@ class WebImageBackend:
                 images.append(response.content)
         return images
 
-    def delete_conversation(self, conversation_id: str) -> None:
-        """把生图会话设为不可见。"""
+    def _cleanup_session(self) -> requests.Session:
+        """创建不绑定 RequestControl 的临时会话，用于在超时或取消后清理官网对话。"""
+        session = requests.Session(**self._session_options)
+        session.headers.update(self.session.headers)
+        for cookie in self.session.cookies:
+            session.cookies.set(cookie.name, cookie.value, domain=cookie.domain or "chatgpt.com")
+        if self._cf_cookies:
+            for part in self._cf_cookies.split(";"):
+                name, separator, value = part.strip().partition("=")
+                if separator and name:
+                    session.cookies.set(name, value, domain="chatgpt.com")
+        return session
+
+    def delete_conversation(self, conversation_id: str, timeout: float = 10.0) -> None:
+        """把生图会话设为不可见；请求超时或已取消时使用独立短超时会话尝试清理。"""
         path = f"/backend-api/conversation/{conversation_id}"
-        response = self.session.patch(self.base_url + path,
-                                      headers=self._headers(path, {"Content-Type": "application/json"}),
-                                      json={"is_visible": False}, timeout=self.control.timeout(60))
-        self._check(response, path)
+        headers = self._headers(path, {"Content-Type": "application/json"})
+        url = self.base_url + path
+        body = {"is_visible": False}
+        if not self.control.expired():
+            try:
+                response = self.session.patch(url, headers=headers, json=body, timeout=timeout)
+                self._check(response, path)
+                return
+            except Exception:
+                pass
+        session = self._cleanup_session()
+        try:
+            response = session.patch(url, headers=headers, json=body, timeout=timeout)
+            self._check(response, path)
+        finally:
+            session.close()
 
 
 def decode_data_url(value: str) -> bytes:

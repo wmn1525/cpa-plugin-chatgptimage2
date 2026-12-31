@@ -68,7 +68,7 @@ helper_path: "C:/CLIProxyAPI/plugins/windows/amd64/cpaimage-helper.exe"
 | `request_timeout` | duration | `20m` | Total timeout for one image request. |
 | `proxy_url` | string | empty | HTTP, HTTPS, or SOCKS5 proxy. |
 | `cf_cookies` | string | empty | Optional Cloudflare cookie string. |
-| `cleanup_conversation` | boolean | `true` | Removes the generated web conversation after success. |
+| `cleanup_conversation` | boolean | `true` | Removes the generated web conversation after each request (success, error, or timeout). |
 | `helper_path` | string | embedded helper | Advanced override: absolute or working-directory-relative external helper path. |
 
 A credential-level `proxy_url` takes precedence over the global plugin proxy.

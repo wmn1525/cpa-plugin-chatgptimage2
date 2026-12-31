@@ -68,7 +68,7 @@ helper_path: "C:/CLIProxyAPI/plugins/windows/amd64/cpaimage-helper.exe"
 | `request_timeout` | duration | `20m` | 单次生图请求总超时。 |
 | `proxy_url` | string | 空 | HTTP、HTTPS 或 SOCKS5 代理。 |
 | `cf_cookies` | string | 空 | 可选 Cloudflare Cookie 字符串。 |
-| `cleanup_conversation` | boolean | `true` | 成功后清理对应网页会话。 |
+| `cleanup_conversation` | boolean | `true` | 请求结束后清理对应网页会话（成功、失败或超时均会尝试清理）。 |
 | `helper_path` | string | 内嵌助手 | 高级覆盖项：外部助手的绝对路径或工作目录相对路径。 |
 
 凭证自身的 `proxy_url` 优先于插件全局代理。

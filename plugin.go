@@ -216,7 +216,7 @@ func registrationInfo() registration {
 				{Name: "request_timeout", Type: pluginapi.ConfigFieldTypeString, Description: "单次生图总超时，例如 20m。"},
 				{Name: "proxy_url", Type: pluginapi.ConfigFieldTypeString, Description: "可选 HTTP/HTTPS/SOCKS5 代理。"},
 				{Name: "cf_cookies", Type: pluginapi.ConfigFieldTypeString, Description: "可选 Cloudflare Cookie 字符串。"},
-				{Name: "cleanup_conversation", Type: pluginapi.ConfigFieldTypeBoolean, Description: "成功后删除网页生图会话。"},
+				{Name: "cleanup_conversation", Type: pluginapi.ConfigFieldTypeBoolean, Description: "请求结束后删除网页生图会话（成功、失败或超时均会尝试清理）。"},
 				{Name: "helper_path", Type: pluginapi.ConfigFieldTypeString, Description: "外部助手可执行文件的绝对或工作目录相对路径。"},
 			},
 		},

@@ -256,11 +256,11 @@ def generate_with_credential(request: ImageRequest, credential: dict[str, Any], 
         backend.bootstrap()
         requirements = backend.get_requirements()
         conduit = backend.prepare_conversation(request.prompt, requirements)
-        events = list(backend.start_generation(request.prompt, requirements, conduit, references))
         files: list[str] = []
         sediments: list[str] = []
         direct_images: list[str] = []
-        for event in events:
+        # 边收边读 SSE，确保中途报错或超时前也能立刻记录 conversation_id 以便 finally 清理。
+        for event in backend.start_generation(request.prompt, requirements, conduit, references):
             conversation_id = conversation_id or extract_conversation_id(event)
             found_files, found_sediments, found_images = extract_references(event)
             append_unique(files, [value for value in found_files if value not in input_file_ids])

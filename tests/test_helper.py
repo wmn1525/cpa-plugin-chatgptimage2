@@ -78,10 +78,7 @@ class MockChatGPTHandler(BaseHTTPRequestHandler):
         self._record_auth()
         if self.path == "/":
             raw = b'<html data-build="mock"><script src="/c/mock/_script.js"></script></html>'
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html")
-            self.end_headers()
-            self.wfile.write(raw)
+            self._send(raw, "text/html")
         elif self.path == f"/backend-api/files/{OUTPUT_FILE_ID}/download":
             self._json({"download_url": self.server.base_url + "/image.png"})
         elif self.path == f"/backend-api/files/{INPUT_FILE_ID}/download":
@@ -141,14 +138,17 @@ class MockChatGPTHandler(BaseHTTPRequestHandler):
                 time.sleep(delay)
             has_ref = b"file-service:" in body
             frames = []
-            if has_ref:
-                frames.append({"conversation_id": "conv_mock", "message": {"author": {"role": "user"},
-                    "content": {"parts": [f"file-service://{INPUT_FILE_ID}", "edit"]}}})
-            if not (has_ref and self.server.poll_only_edit):
-                frames.append({"conversation_id": "conv_mock", "message": {"author": {"role": "tool"},
-                    "metadata": {"async_task_type": "image_gen"}, "content": {"parts": [f"file-service://{OUTPUT_FILE_ID}"]}}})
-            raw = ("".join("data: " + json.dumps(f) + "\n\n" for f in frames) + "data: [DONE]\n\n").encode()
-            self._send(raw, "text/event-stream")
+            if self.server.fail_after_conv_id:
+                frames = [{"conversation_id": "conv_mock", "message": {"author": {"role": "user"}, "content": {"parts": ["hi"]}}},
+                          {"type": "error", "error": {"code": "token_invalidated"}}]
+            else:
+                if has_ref:
+                    frames.append({"conversation_id": "conv_mock", "message": {"author": {"role": "user"},
+                        "content": {"parts": [f"file-service://{INPUT_FILE_ID}", "edit"]}}})
+                if not (has_ref and self.server.poll_only_edit):
+                    frames.append({"conversation_id": "conv_mock", "message": {"author": {"role": "tool"},
+                        "metadata": {"async_task_type": "image_gen"}, "content": {"parts": [f"file-service://{OUTPUT_FILE_ID}"]}}})
+            self._send(("".join("data: " + json.dumps(f) + "\n\n" for f in frames) + "data: [DONE]\n\n").encode(), "text/event-stream")
         elif self.path == "/backend-api/files":
             self._json({"file_id": INPUT_FILE_ID, "upload_url": self.server.base_url + "/upload"})
         elif self.path == f"/backend-api/files/{INPUT_FILE_ID}/uploaded":
@@ -167,16 +167,15 @@ class MockChatGPTHandler(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:
         """接收模拟对象存储图片上传。"""
         self._record_auth()
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length else b""
-        self.send_response(201)
-        self.end_headers()
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(201); self.end_headers()
 
     def do_PATCH(self) -> None:
         """接收会话隐藏请求。"""
         self._record_auth()
-        length = int(self.headers.get("Content-Length") or 0)
-        body = self.rfile.read(length) if length else b""
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        with self.server.poll_lock:
+            self.server.deleted_conversations.append(self.path)
         self._json({"ok": True})
 
 
@@ -189,8 +188,9 @@ class MockServer:
         self.server.base_url = f"http://127.0.0.1:{self.server.server_port}"
         self.server.generation_delay = 0
         self.server.output_bytes = PNG_1X1
-        self.server.poll_only_edit = False
+        self.server.poll_only_edit = self.server.fail_after_conv_id = False
         self.server.poll_count = 0
+        self.server.deleted_conversations = []
         self.server.poll_lock = threading.Lock()
         self.server.poll_statuses = []
         self.server.auth_lock = threading.Lock()
@@ -294,6 +294,18 @@ class HelperTests(unittest.TestCase):
                                                    {"prompt": "cat", "model": "gpt-image-2-web"}, stream=True, model="gpt-image-2-web"))
             chunk = json.loads(base64.b64decode(res["body_base64"]).decode().splitlines()[0].removeprefix("data: "))
             self.assertEqual(chunk["model"], "gpt-image-2-web")
+
+    def test_cleanup_runs_on_error_and_timeout(self) -> None:
+        """SSE 中途报错及请求超时/取消后仍应清理官网会话。"""
+        with MockServer() as mock:
+            mock.server.fail_after_conv_id = True
+            with self.assertRaises(HelperError):
+                handle_images(self._mock_payload(mock.server.base_url, "/v1/images/generations", {"prompt": "cat"}))
+            self.assertEqual(mock.server.deleted_conversations, ["/backend-api/conversation/conv_mock"])
+            mock.server.deleted_conversations.clear()
+            control = RequestControl(10); backend = WebImageBackend("fake-token", mock.server.base_url, control)
+            control.cancel(); backend.delete_conversation("conv_mock"); backend.close()
+            self.assertEqual(mock.server.deleted_conversations, ["/backend-api/conversation/conv_mock"])
 
     def test_busy_credential_switches_immediately(self) -> None:
         """首选凭证忙碌时应立即尝试其他账号而不是阻塞。"""
