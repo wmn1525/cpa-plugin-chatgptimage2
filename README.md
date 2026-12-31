@@ -43,6 +43,7 @@ plugins:
     cpaimage:
       enabled: true
       priority: 100
+      model: "gpt-image-2"
       base_url: "https://chatgpt.com"
       request_timeout: "20m"
       proxy_url: ""
@@ -62,6 +63,7 @@ helper_path: "C:/CLIProxyAPI/plugins/windows/amd64/cpaimage-helper.exe"
 |---|---|---|---|
 | `enabled` | boolean | `true` | Enables or disables this plugin. |
 | `priority` | integer | `100` | CPA plugin routing priority. |
+| `model` | string | `gpt-image-2` | Model name(s) routed to this plugin (comma-separated aliases, e.g. `gpt-image-2-web`). |
 | `base_url` | string | `https://chatgpt.com` | ChatGPT web upstream or local mock service. |
 | `request_timeout` | duration | `20m` | Total timeout for one image request. |
 | `proxy_url` | string | empty | HTTP, HTTPS, or SOCKS5 proxy. |

@@ -9,6 +9,7 @@ import (
 )
 
 type helperExecutionRequest struct {
+	Model               string             `json:"model,omitempty"`
 	RequestPath         string             `json:"request_path"`
 	BodyBase64          string             `json:"body_base64"`
 	ContentType         string             `json:"content_type"`
@@ -43,6 +44,7 @@ func (p *imagePlugin) executeHelper(req rpcExecutorRequest) (executionResult, er
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.RequestTimeout)
 	defer cancel()
 	payload := helperExecutionRequest{
+		Model:               req.Model,
 		RequestPath:         metadataString(req.Metadata, "request_path"),
 		BodyBase64:          base64.StdEncoding.EncodeToString(req.Payload),
 		ContentType:         req.Headers.Get("Content-Type"),

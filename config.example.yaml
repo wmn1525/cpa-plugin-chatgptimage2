@@ -6,6 +6,7 @@ plugins:
     cpaimage:
       enabled: true
       priority: 100
+      model: "gpt-image-2"
       base_url: "https://chatgpt.com"
       request_timeout: "20m"
       proxy_url: ""

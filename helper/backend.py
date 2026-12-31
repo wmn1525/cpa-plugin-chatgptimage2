@@ -247,9 +247,10 @@ class WebImageBackend:
         return self._headers(path, extra)
 
     def poll_image_references(self, conversation_id: str, file_ids: list[str], sediment_ids: list[str],
-                              timeout: float) -> tuple[list[str], list[str]]:
+                              timeout: float, excluded_ids: set[str] | None = None) -> tuple[list[str], list[str]]:
         """轮询 conversation 文档直到出现可下载图片引用。"""
         deadline = time.monotonic() + timeout
+        ignored = excluded_ids or set()
         if not file_ids and not sediment_ids:
             self.control.sleep(min(5.0, max(0.0, timeout)))
         attempt = 0
@@ -267,8 +268,8 @@ class WebImageBackend:
             if contains_invalid_token_error(payload):
                 raise UpstreamError("CPA 凭证在图片轮询阶段失效", 401, False)
             found_files, found_sediments, _ = extract_references(payload)
-            append_unique(file_ids, found_files)
-            append_unique(sediment_ids, found_sediments)
+            append_unique(file_ids, [value for value in found_files if value not in ignored])
+            append_unique(sediment_ids, [value for value in found_sediments if value not in ignored])
             if file_ids or sediment_ids:
                 return file_ids, sediment_ids
             self.control.sleep(min(5.0, max(0.0, deadline - time.monotonic())))

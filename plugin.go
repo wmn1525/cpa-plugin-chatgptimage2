@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 	"sync"
 
 	"github.com/router-for-me/CLIProxyAPI/v7/sdk/pluginabi"
@@ -146,9 +145,12 @@ func (p *imagePlugin) shutdown() {
 	}
 }
 
-// routeModel 仅劫持两个 Images API 上的 gpt-image-2 请求。
+// routeModel 仅劫持两个 Images API 上匹配配置模型名的请求。
 func (p *imagePlugin) routeModel(req pluginapi.ModelRouteRequest) pluginapi.ModelRouteResponse {
-	if !strings.EqualFold(strings.TrimSpace(req.RequestedModel), "gpt-image-2") {
+	p.mu.RLock()
+	cfg := p.config
+	p.mu.RUnlock()
+	if !cfg.matchesModel(req.RequestedModel) {
 		return pluginapi.ModelRouteResponse{}
 	}
 	path, _ := req.Metadata["request_path"].(string)
@@ -186,6 +188,7 @@ func registrationInfo() registration {
 			Author:           "wmn1525",
 			GitHubRepository: pluginRepositoryURL,
 			ConfigFields: []pluginapi.ConfigField{
+				{Name: "model", Type: pluginapi.ConfigFieldTypeString, Description: "路由到网页生图链路的模型名，默认 gpt-image-2，支持逗号分隔多个别名。"},
 				{Name: "base_url", Type: pluginapi.ConfigFieldTypeString, Description: "ChatGPT 网页上游地址。"},
 				{Name: "request_timeout", Type: pluginapi.ConfigFieldTypeString, Description: "单次生图总超时，例如 20m。"},
 				{Name: "proxy_url", Type: pluginapi.ConfigFieldTypeString, Description: "可选 HTTP/HTTPS/SOCKS5 代理。"},

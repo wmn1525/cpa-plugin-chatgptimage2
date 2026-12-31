@@ -32,6 +32,7 @@ class ImageRequest:
     """保存标准化后的 Images API 请求。"""
 
     prompt: str
+    model: str = "gpt-image-2"
     n: int = 1
     size: str = "1024x1024"
     quality: str = "auto"
@@ -46,7 +47,7 @@ def handle_images(payload: dict[str, Any], control: RequestControl | None = None
     control = control or RequestControl(float(payload.get("timeout_seconds") or 30))
     request = parse_image_request(base64.b64decode(payload.get("body_base64") or ""),
                                   str(payload.get("content_type") or ""), bool(payload.get("stream")),
-                                  str(payload.get("request_path") or ""))
+                                  str(payload.get("request_path") or ""), str(payload.get("model") or ""))
     credentials = list(payload.get("credentials") or [])
     if not credentials:
         raise HelperError("CPA 中没有可用凭证", 503, "no_credentials")
@@ -61,7 +62,7 @@ def handle_images(payload: dict[str, Any], control: RequestControl | None = None
     data = [item for item in results if item is not None]
     created = int(time.time())
     if request.stream:
-        chunk = {"object": "image.generation.result", "created": created, "model": "gpt-image-2",
+        chunk = {"object": "image.generation.result", "created": created, "model": request.model or "gpt-image-2",
                  "index": 1, "total": len(data), "data": data}
         body = "data: " + json.dumps(chunk, ensure_ascii=False, separators=(",", ":")) + "\n\ndata: [DONE]\n\n"
         content_type = "text/event-stream"
@@ -72,14 +73,17 @@ def handle_images(payload: dict[str, Any], control: RequestControl | None = None
             "body_base64": base64.b64encode(body.encode()).decode()}
 
 
-def parse_image_request(body: bytes, content_type: str, stream_override: bool, request_path: str = "") -> ImageRequest:
+def parse_image_request(body: bytes, content_type: str, stream_override: bool, request_path: str = "",
+                        model_override: str = "") -> ImageRequest:
     """解析 JSON 或 multipart Images API 请求。"""
+    fallback_model = model_override.strip() or "gpt-image-2"
     if content_type.lower().startswith("multipart/form-data"):
         values, files = parse_multipart(body, content_type)
         prompt = first(values.get("prompt"))
+        model = first(values.get("model")).strip() or fallback_model
         images = files.get("image[]", []) or files.get("image", [])
         masks = files.get("mask", [])
-        request = ImageRequest(prompt=prompt, n=parse_int(first(values.get("n")), 1),
+        request = ImageRequest(prompt=prompt, model=model, n=parse_int(first(values.get("n")), 1),
                                size=first(values.get("size")) or "1024x1024",
                                quality=first(values.get("quality")) or "auto",
                                response_format=first(values.get("response_format")) or "b64_json",
@@ -90,6 +94,7 @@ def parse_image_request(body: bytes, content_type: str, stream_override: bool, r
             value = json.loads(body or b"{}")
         except json.JSONDecodeError as exc:
             raise HelperError(f"请求 JSON 无效: {exc}", 400, "invalid_request") from exc
+        model = str(value.get("model") or "").strip() or fallback_model
         images: list[str] = []
         for item in value.get("images") or []:
             if isinstance(item, dict) and item.get("image_url"):
@@ -102,7 +107,7 @@ def parse_image_request(body: bytes, content_type: str, stream_override: bool, r
         mask = value.get("mask")
         if isinstance(mask, dict) and mask.get("image_url"):
             masks.append(str(mask["image_url"]))
-        request = ImageRequest(prompt=str(value.get("prompt") or ""), n=parse_int(value.get("n"), 1),
+        request = ImageRequest(prompt=str(value.get("prompt") or ""), model=model, n=parse_int(value.get("n"), 1),
                                size=str(value.get("size") or "1024x1024"),
                                quality=str(value.get("quality") or "auto"),
                                response_format=str(value.get("response_format") or "b64_json"),
@@ -246,6 +251,8 @@ def generate_with_credential(request: ImageRequest, credential: dict[str, Any], 
             normalized_images = composite_masks(normalized_images, normalized_masks)
         references = [backend.upload_image(value, f"image_{number}.png")
                       for number, value in enumerate(normalized_images, start=1)]
+        # 上传后的输入图会随用户消息回显在 SSE 和会话历史中，必须排除以免被当成生成结果返回。
+        input_file_ids = {str(item.get("file_id") or "") for item in references if item.get("file_id")}
         backend.bootstrap()
         requirements = backend.get_requirements()
         conduit = backend.prepare_conversation(request.prompt, requirements)
@@ -256,8 +263,8 @@ def generate_with_credential(request: ImageRequest, credential: dict[str, Any], 
         for event in events:
             conversation_id = conversation_id or extract_conversation_id(event)
             found_files, found_sediments, found_images = extract_references(event)
-            append_unique(files, found_files)
-            append_unique(sediments, found_sediments)
+            append_unique(files, [value for value in found_files if value not in input_file_ids])
+            append_unique(sediments, [value for value in found_sediments if value not in input_file_ids])
             append_unique(direct_images, found_images)
         if direct_images:
             raw = base64.b64decode(direct_images[0])
@@ -265,7 +272,9 @@ def generate_with_credential(request: ImageRequest, credential: dict[str, Any], 
             if not conversation_id:
                 raise HelperError("上游 SSE 未返回 conversation_id")
             if not files and not sediments:
-                files, sediments = backend.poll_image_references(conversation_id, files, sediments, control.timeout())
+                files, sediments = backend.poll_image_references(
+                    conversation_id, files, sediments, control.timeout(), excluded_ids=input_file_ids
+                )
             images = backend.download_images(conversation_id, files, sediments)
             if not images:
                 raise HelperError("上游完成但未取得图片结果")
@@ -273,7 +282,7 @@ def generate_with_credential(request: ImageRequest, credential: dict[str, Any], 
         encoded = base64.b64encode(raw).decode()
         item = {"revised_prompt": request.prompt}
         if request.response_format == "url":
-            item["url"] = "data:image/png;base64," + encoded
+            item["url"] = f"data:{image_mime_type(raw)};base64," + encoded
         else:
             item["b64_json"] = encoded
         return item
@@ -290,6 +299,19 @@ def generate_with_credential(request: ImageRequest, credential: dict[str, Any], 
             except Exception:
                 pass
         backend.close()
+
+
+def image_mime_type(raw: bytes) -> str:
+    """按文件头识别上游返回的真实图片类型，避免 url 模式标错 MIME。"""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return "image/png"
 
 
 def normalize_image_source(backend: WebImageBackend, value: str) -> str:

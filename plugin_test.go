@@ -18,14 +18,14 @@ func TestParseConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseConfig() error = %v", err)
 	}
-	if cfg.BaseURL != defaultBaseURL || cfg.RequestTimeout != 20*time.Minute || !cfg.CleanupConversation {
+	if cfg.Model != defaultModel || cfg.BaseURL != defaultBaseURL || cfg.RequestTimeout != 20*time.Minute || !cfg.CleanupConversation {
 		t.Fatalf("默认配置异常: %#v", cfg)
 	}
-	cfg, err = parseConfig([]byte("base_url: http://127.0.0.1:9000/\nrequest_timeout: 30s\ncleanup_conversation: false\n"))
+	cfg, err = parseConfig([]byte("model: \" gpt-image-2-web , GPT-IMAGE-2-WEB , web-img \"\nbase_url: http://127.0.0.1:9000/\nrequest_timeout: 30s\ncleanup_conversation: false\n"))
 	if err != nil {
 		t.Fatalf("parseConfig(custom) error = %v", err)
 	}
-	if cfg.BaseURL != "http://127.0.0.1:9000" || cfg.RequestTimeout != 30*time.Second || cfg.CleanupConversation {
+	if cfg.Model != "gpt-image-2-web,web-img" || cfg.BaseURL != "http://127.0.0.1:9000" || cfg.RequestTimeout != 30*time.Second || cfg.CleanupConversation {
 		t.Fatalf("显式配置异常: %#v", cfg)
 	}
 }
@@ -147,6 +147,53 @@ func TestRouteModel(t *testing.T) {
 		if response.Handled != test.handled {
 			t.Fatalf("routeModel(%s, %s).Handled = %v", test.model, test.path, response.Handled)
 		}
+	}
+}
+
+// TestRouteModelCustomAlias 验证自定义模型名与逗号分隔别名路由互不劫持。
+func TestRouteModelCustomAlias(t *testing.T) {
+	defaultPlugin := newImagePlugin(runtimeConfig{})
+	if !defaultPlugin.routeModel(pluginapi.ModelRouteRequest{
+		RequestedModel: "gpt-image-2",
+		Metadata:       map[string]any{"request_path": "/v1/images/edits"},
+	}).Handled {
+		t.Fatal("默认配置应路由 gpt-image-2")
+	}
+	if defaultPlugin.routeModel(pluginapi.ModelRouteRequest{
+		RequestedModel: "gpt-image-2.6",
+		Metadata:       map[string]any{"request_path": "/v1/images/edits"},
+	}).Handled {
+		t.Fatal("默认配置不应劫持 gpt-image-2.6")
+	}
+
+	customPlugin := newImagePlugin(runtimeConfig{Model: "gpt-image-2-web"})
+	if !customPlugin.routeModel(pluginapi.ModelRouteRequest{
+		RequestedModel: "GPT-IMAGE-2-WEB",
+		Metadata:       map[string]any{"request_path": "/v1/images/edits"},
+	}).Handled {
+		t.Fatal("自定义模型名应忽略大小写匹配")
+	}
+	if customPlugin.routeModel(pluginapi.ModelRouteRequest{
+		RequestedModel: "gpt-image-2",
+		Metadata:       map[string]any{"request_path": "/v1/images/edits"},
+	}).Handled {
+		t.Fatal("自定义模型名生效后不应再劫持默认 gpt-image-2")
+	}
+
+	multiPlugin := newImagePlugin(runtimeConfig{Model: "gpt-image-2-web, web-img"})
+	for _, model := range []string{"gpt-image-2-web", "WEB-IMG"} {
+		if !multiPlugin.routeModel(pluginapi.ModelRouteRequest{
+			RequestedModel: model,
+			Metadata:       map[string]any{"request_path": "/v1/images/generations"},
+		}).Handled {
+			t.Fatalf("逗号分隔别名应匹配 %s", model)
+		}
+	}
+	if multiPlugin.routeModel(pluginapi.ModelRouteRequest{
+		RequestedModel: "gpt-image-2.6-sunburst",
+		Metadata:       map[string]any{"request_path": "/v1/images/generations"},
+	}).Handled {
+		t.Fatal("逗号分隔别名不应劫持未配置模型")
 	}
 }
 

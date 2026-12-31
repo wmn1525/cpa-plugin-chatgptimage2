@@ -11,9 +11,13 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const defaultBaseURL = "https://chatgpt.com"
+const (
+	defaultBaseURL = "https://chatgpt.com"
+	defaultModel   = "gpt-image-2"
+)
 
 type pluginConfig struct {
+	Model               string `yaml:"model"`
 	BaseURL             string `yaml:"base_url"`
 	RequestTimeout      string `yaml:"request_timeout"`
 	ProxyURL            string `yaml:"proxy_url"`
@@ -23,12 +27,50 @@ type pluginConfig struct {
 }
 
 type runtimeConfig struct {
+	Model               string
 	BaseURL             string
 	RequestTimeout      time.Duration
 	ProxyURL            string
 	CFCookies           string
 	CleanupConversation bool
 	HelperPath          string
+}
+
+// normalizeModels 规范化逗号分隔的模型名列表，去重并保留首次出现的写法。
+func normalizeModels(raw string) string {
+	seen := make(map[string]struct{})
+	models := make([]string, 0)
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		models = append(models, name)
+	}
+	if len(models) == 0 {
+		return defaultModel
+	}
+	return strings.Join(models, ",")
+}
+
+// matchesModel 判断请求模型名是否命中配置中的任意别名。
+func (c runtimeConfig) matchesModel(requested string) bool {
+	target := strings.ToLower(strings.TrimSpace(requested))
+	if target == "" {
+		return false
+	}
+	configured := normalizeModels(c.Model)
+	for _, part := range strings.Split(configured, ",") {
+		if strings.ToLower(strings.TrimSpace(part)) == target {
+			return true
+		}
+	}
+	return false
 }
 
 // parseConfig 解析并校验插件 YAML 配置。
@@ -60,6 +102,7 @@ func parseConfig(raw []byte) (runtimeConfig, error) {
 		return runtimeConfig{}, errHelper
 	}
 	return runtimeConfig{
+		Model:               normalizeModels(cfg.Model),
 		BaseURL:             baseURL,
 		RequestTimeout:      timeout,
 		ProxyURL:            strings.TrimSpace(cfg.ProxyURL),

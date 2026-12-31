@@ -43,6 +43,7 @@ plugins:
     cpaimage:
       enabled: true
       priority: 100
+      model: "gpt-image-2"
       base_url: "https://chatgpt.com"
       request_timeout: "20m"
       proxy_url: ""
@@ -62,6 +63,7 @@ helper_path: "C:/CLIProxyAPI/plugins/windows/amd64/cpaimage-helper.exe"
 |---|---|---|---|
 | `enabled` | boolean | `true` | 启用或停用插件。 |
 | `priority` | integer | `100` | CPA 插件路由优先级。 |
+| `model` | string | `gpt-image-2` | 路由到本插件的模型名，默认 `gpt-image-2`，支持逗号分隔多个别名（例如 `gpt-image-2-web`）。 |
 | `base_url` | string | `https://chatgpt.com` | ChatGPT 网页上游或本地模拟服务地址。 |
 | `request_timeout` | duration | `20m` | 单次生图请求总超时。 |
 | `proxy_url` | string | 空 | HTTP、HTTPS 或 SOCKS5 代理。 |
