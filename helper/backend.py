@@ -17,6 +17,11 @@ from PIL import Image
 
 from helper.control import RequestControl
 from helper.errors import HelperError, UpstreamError
+from helper.limits import (
+    classify_assistant_no_image_text,
+    extract_conversation_diagnostics,
+    raise_for_no_image_text,
+)
 from helper.pow import build_legacy_requirements_token, build_proof_token, parse_pow_resources
 from helper.turnstile import solve_turnstile_token
 
@@ -248,9 +253,51 @@ class WebImageBackend:
             extra["X-Oai-Turn-Trace-Id"] = str(uuid.uuid4())
         return self._headers(path, extra)
 
+    def fetch_conversation(self, conversation_id: str, timeout: float = 60.0) -> dict[str, Any]:
+        """读取单次 conversation 文档 JSON。"""
+        path = f"/backend-api/conversation/{conversation_id}"
+        response = self.session.get(self.base_url + path, headers=self._headers(path, {"Accept": "application/json"}),
+                                    timeout=self.control.timeout(timeout))
+        self._check(response, path)
+        payload = response.json()
+        if contains_invalid_token_error(payload):
+            raise UpstreamError("CPA 凭证在图片轮询阶段失效", 401, False)
+        return payload
+
+    def check_tasks_error(self, conversation_id: str) -> str:
+        """尽力查询 /backend-api/tasks 中当前会话的生图失败信息。"""
+        if not conversation_id:
+            return ""
+        path = "/backend-api/tasks"
+        try:
+            response = self.session.get(self.base_url + path,
+                                        headers=self._headers(path, {"Accept": "application/json"}),
+                                        timeout=self.control.timeout(15))
+            if response.status_code >= 400:
+                return ""
+            tasks = (response.json() or {}).get("tasks") or []
+        except Exception:
+            return ""
+        for task in tasks:
+            if not isinstance(task, dict):
+                continue
+            cid = str(task.get("conversation_id") or task.get("original_conversation_id") or "")
+            if cid and cid != conversation_id:
+                continue
+            img_msg = task.get("image_gen_message")
+            if not isinstance(img_msg, dict):
+                continue
+            meta = img_msg.get("metadata") if isinstance(img_msg.get("metadata"), dict) else {}
+            if not meta.get("is_error"):
+                continue
+            parts = ((img_msg.get("content") or {}).get("parts")) or []
+            text = "".join(p for p in parts if isinstance(p, str)).strip()
+            return text or "ChatGPT 网页图像生成失败"
+        return ""
+
     def poll_image_references(self, conversation_id: str, file_ids: list[str], sediment_ids: list[str],
                               timeout: float, excluded_ids: set[str] | None = None) -> tuple[list[str], list[str]]:
-        """轮询 conversation 文档直到出现可下载图片引用。"""
+        """轮询 conversation 文档直到出现可下载图片引用或明确失败/限流。"""
         deadline = time.monotonic() + timeout
         ignored = excluded_ids or set()
         if not file_ids and not sediment_ids:
@@ -274,6 +321,14 @@ class WebImageBackend:
             append_unique(sediment_ids, [value for value in found_sediments if value not in ignored])
             if file_ids or sediment_ids:
                 return file_ids, sediment_ids
+            error_text, assistant_text = extract_conversation_diagnostics(payload)
+            if error_text:
+                raise_for_no_image_text(error_text, force_error=True)
+            if assistant_text and classify_assistant_no_image_text(assistant_text).kind != "unknown":
+                raise_for_no_image_text(assistant_text)
+            task_error = self.check_tasks_error(conversation_id)
+            if task_error:
+                raise_for_no_image_text(task_error, force_error=True)
             self.control.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
         raise HelperError("ChatGPT 网页生图轮询超时", 504, "image_timeout")
 

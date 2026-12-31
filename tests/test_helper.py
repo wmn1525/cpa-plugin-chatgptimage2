@@ -494,6 +494,6 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(overlap, [])
         self.assertGreaterEqual(peak, 2)
 
-
+from tests.test_limits import LimitTests  # noqa: E402,F401
 if __name__ == "__main__":
     unittest.main()

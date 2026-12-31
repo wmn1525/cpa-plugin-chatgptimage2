@@ -19,6 +19,12 @@ from PIL import Image
 from helper.backend import WebImageBackend, extract_conversation_id, extract_references
 from helper.control import RequestControl
 from helper.errors import HelperError, UpstreamError
+from helper.limits import (
+    classify_assistant_no_image_text,
+    extract_conversation_diagnostics,
+    extract_sse_assistant_text,
+    raise_for_no_image_text,
+)
 
 _cursor_lock = threading.Lock()
 _state_lock = threading.Lock()
@@ -180,10 +186,12 @@ def generate_one(request: ImageRequest, credentials: list[dict[str, Any]], setti
                 if exc.status_code in (401, 403):
                     set_credential_cooldown(key, 300)
                 elif exc.status_code == 429:
-                    set_credential_cooldown(key, 120)
+                    set_credential_cooldown(key, exc.cooldown_seconds or 120)
                 elif exc.retryable:
-                    set_credential_cooldown(key, 30)
+                    set_credential_cooldown(key, exc.cooldown_seconds or 30)
             except HelperError as exc:
+                if exc.status_code == 400:
+                    raise
                 errors.append(str(exc))
                 failure_statuses.append(exc.status_code)
                 last_error = exc
@@ -201,6 +209,8 @@ def generate_one(request: ImageRequest, credentials: list[dict[str, Any]], setti
         raise HelperError("等待可用 CPA 凭证或网页生图执行超时", 504, "image_timeout")
     if failure_statuses and all(status in (401, 403) for status in failure_statuses):
         raise HelperError(str(last_error), 401, "credential_expired")
+    if failure_statuses and all(status == 429 for status in failure_statuses):
+        raise HelperError(str(last_error), 429, last_error.code if last_error else "rate_limit_exceeded")
     raise HelperError(errors[-1] if errors else "全部 CPA 凭证均忙碌或不可用", 503, "all_credentials_failed")
 
 
@@ -259,6 +269,8 @@ def generate_with_credential(request: ImageRequest, credential: dict[str, Any], 
         files: list[str] = []
         sediments: list[str] = []
         direct_images: list[str] = []
+        assistant_chunks: list[str] = []
+        error_chunks: list[str] = []
         # 边收边读 SSE，确保中途报错或超时前也能立刻记录 conversation_id 以便 finally 清理。
         for event in backend.start_generation(request.prompt, requirements, conduit, references):
             conversation_id = conversation_id or extract_conversation_id(event)
@@ -266,11 +278,26 @@ def generate_with_credential(request: ImageRequest, credential: dict[str, Any], 
             append_unique(files, [value for value in found_files if value not in input_file_ids])
             append_unique(sediments, [value for value in found_sediments if value not in input_file_ids])
             append_unique(direct_images, found_images)
+            text_piece, is_error = extract_sse_assistant_text(event)
+            if text_piece:
+                (error_chunks if is_error else assistant_chunks).append(text_piece)
         if direct_images:
             raw = base64.b64decode(direct_images[0])
         else:
             if not conversation_id:
                 raise HelperError("上游 SSE 未返回 conversation_id")
+            if not files and not sediments:
+                sse_error = "".join(error_chunks).strip()
+                sse_text = "".join(assistant_chunks).strip()
+                if sse_error or classify_assistant_no_image_text(sse_text).kind != "unknown":
+                    snapshot = backend.fetch_conversation(conversation_id, timeout=30)
+                    snap_files, snap_sediments, _ = extract_references(snapshot)
+                    append_unique(files, [value for value in snap_files if value not in input_file_ids])
+                    append_unique(sediments, [value for value in snap_sediments if value not in input_file_ids])
+                    if not files and not sediments:
+                        conv_err, conv_text = extract_conversation_diagnostics(snapshot)
+                        raise_for_no_image_text(sse_error or conv_err or sse_text or conv_text,
+                                                force_error=bool(sse_error or conv_err))
             if not files and not sediments:
                 files, sediments = backend.poll_image_references(
                     conversation_id, files, sediments, control.timeout(), excluded_ids=input_file_ids
