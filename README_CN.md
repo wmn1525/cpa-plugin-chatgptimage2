@@ -49,6 +49,8 @@ plugins:
       proxy_url: ""
       cf_cookies: ""
       cleanup_conversation: true
+      follow_cpa_routing: true
+      routing_strategy: "auto"
 ```
 
 普通用户无需配置 `helper_path`。只有调试外部助手时才设置绝对路径，例如：
@@ -69,6 +71,8 @@ helper_path: "C:/CLIProxyAPI/plugins/windows/amd64/cpaimage-helper.exe"
 | `proxy_url` | string | 空 | HTTP、HTTPS 或 SOCKS5 代理。 |
 | `cf_cookies` | string | 空 | 可选 Cloudflare Cookie 字符串。 |
 | `cleanup_conversation` | boolean | `true` | 请求结束后清理对应网页会话（成功、失败或超时均会尝试清理）。 |
+| `follow_cpa_routing` | boolean | `true` | 开启后跟随 CPA 路由编排的优先级分层、权重与同层策略；关闭则对所有账号扁平轮询。 |
+| `routing_strategy` | enum | `auto` | 同层分配策略：`auto`（自动读取 CPA `routing.strategy`）、`round-robin`、`weighted-round-robin` 或 `fill-first`。 |
 | `helper_path` | string | 内嵌助手 | 高级覆盖项：外部助手的绝对路径或工作目录相对路径。 |
 
 凭证自身的 `proxy_url` 优先于插件全局代理。

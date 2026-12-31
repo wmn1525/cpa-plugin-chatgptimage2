@@ -217,6 +217,8 @@ func registrationInfo() registration {
 				{Name: "proxy_url", Type: pluginapi.ConfigFieldTypeString, Description: "可选 HTTP/HTTPS/SOCKS5 代理。"},
 				{Name: "cf_cookies", Type: pluginapi.ConfigFieldTypeString, Description: "可选 Cloudflare Cookie 字符串。"},
 				{Name: "cleanup_conversation", Type: pluginapi.ConfigFieldTypeBoolean, Description: "请求结束后删除网页生图会话（成功、失败或超时均会尝试清理）。"},
+				{Name: "follow_cpa_routing", Type: pluginapi.ConfigFieldTypeBoolean, Description: "开启后跟随 CPA 路由编排的优先级分层、权重与同层策略；关闭则全量扁平轮询。"},
+				{Name: "routing_strategy", Type: pluginapi.ConfigFieldTypeEnum, EnumValues: []string{routingStrategyAuto, routingStrategyRoundRobin, routingStrategyWeightedRoundRobin, routingStrategyFillFirst}, Description: "同层分配策略：auto 自动读取 CPA 路由编排策略，或手动指定 round-robin / weighted-round-robin / fill-first。"},
 				{Name: "helper_path", Type: pluginapi.ConfigFieldTypeString, Description: "外部助手可执行文件的绝对或工作目录相对路径。"},
 			},
 		},

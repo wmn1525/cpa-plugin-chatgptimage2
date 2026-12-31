@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -18,15 +19,65 @@ func TestParseConfigDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseConfig() error = %v", err)
 	}
-	if cfg.Model != defaultModel || cfg.BaseURL != defaultBaseURL || cfg.RequestTimeout != 20*time.Minute || !cfg.CleanupConversation {
+	if cfg.Model != defaultModel || cfg.BaseURL != defaultBaseURL || cfg.RequestTimeout != 20*time.Minute || !cfg.CleanupConversation || !cfg.FollowCPARouting || cfg.RoutingStrategy != routingStrategyAuto {
 		t.Fatalf("默认配置异常: %#v", cfg)
 	}
-	cfg, err = parseConfig([]byte("model: \" gpt-image-2-web , GPT-IMAGE-2-WEB , web-img \"\nbase_url: http://127.0.0.1:9000/\nrequest_timeout: 30s\ncleanup_conversation: false\n"))
+	cfg, err = parseConfig([]byte("model: \" gpt-image-2-web , GPT-IMAGE-2-WEB , web-img \"\nbase_url: http://127.0.0.1:9000/\nrequest_timeout: 30s\ncleanup_conversation: false\nfollow_cpa_routing: false\nrouting_strategy: fill-first\n"))
 	if err != nil {
 		t.Fatalf("parseConfig(custom) error = %v", err)
 	}
-	if cfg.Model != "gpt-image-2-web,web-img" || cfg.BaseURL != "http://127.0.0.1:9000" || cfg.RequestTimeout != 30*time.Second || cfg.CleanupConversation {
+	if cfg.Model != "gpt-image-2-web,web-img" || cfg.BaseURL != "http://127.0.0.1:9000" || cfg.RequestTimeout != 30*time.Second || cfg.CleanupConversation || cfg.FollowCPARouting || cfg.RoutingStrategy != routingStrategyFillFirst {
 		t.Fatalf("显式配置异常: %#v", cfg)
+	}
+	if _, err := parseConfig([]byte("routing_strategy: unknown-mode\n")); err == nil {
+		t.Fatal("非法 routing_strategy 应返回错误")
+	}
+}
+
+// TestResolveHostRoutingStrategy 验证 auto 模式读取 CPA routing.strategy 以及显式覆盖优先级。
+func TestResolveHostRoutingStrategy(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	t.Setenv("CPA_CONFIG_PATH", cfgPath)
+	if err := os.WriteFile(cfgPath, []byte("routing:\n  strategy: \"fill-first\"\n"), 0o600); err != nil {
+		t.Fatalf("写入临时配置失败: %v", err)
+	}
+	if got := resolveHostRoutingStrategy("auto"); got != routingStrategyFillFirst {
+		t.Fatalf("auto 应读取 fill-first，实际得到 %s", got)
+	}
+	if err := os.WriteFile(cfgPath, []byte("routing:\n  strategy: \"weighted-round-robin\"\n"), 0o600); err != nil {
+		t.Fatalf("更新临时配置失败: %v", err)
+	}
+	if got := resolveHostRoutingStrategy("auto"); got != routingStrategyWeightedRoundRobin {
+		t.Fatalf("auto 应读取 weighted-round-robin，实际得到 %s", got)
+	}
+	if got := resolveHostRoutingStrategy("round-robin"); got != routingStrategyRoundRobin {
+		t.Fatalf("显式策略应覆盖宿主配置，实际得到 %s", got)
+	}
+	t.Setenv("CPA_CONFIG_PATH", filepath.Join(dir, "missing.yaml"))
+	if got := resolveHostRoutingStrategy("auto"); got != routingStrategyRoundRobin {
+		t.Fatalf("缺少宿主配置时应回退 round-robin，实际得到 %s", got)
+	}
+}
+
+// TestParseCredentialWeight 验证数字、字符串、嵌套 metadata 权重与默认回退。
+func TestParseCredentialWeight(t *testing.T) {
+	cases := []struct {
+		name string
+		data map[string]any
+		want int
+	}{
+		{"float", map[string]any{"weight": float64(4)}, 4},
+		{"string", map[string]any{"weight": "3"}, 3},
+		{"metadata", map[string]any{"metadata": map[string]any{"weight": 5}}, 5},
+		{"invalid", map[string]any{"weight": 0}, 1},
+		{"decimal", map[string]any{"weight": 1.5}, 1},
+		{"empty", map[string]any{}, 1},
+	}
+	for _, tc := range cases {
+		if got := parseCredentialWeight(tc.data); got != tc.want {
+			t.Fatalf("parseCredentialWeight(%s) = %d, want %d", tc.name, got, tc.want)
+		}
 	}
 }
 

@@ -25,6 +25,7 @@ from helper.limits import (
     extract_sse_assistant_text,
     raise_for_no_image_text,
 )
+from helper.routing import order_credentials, reset_routing_state
 
 _cursor_lock = threading.Lock()
 _state_lock = threading.Lock()
@@ -152,7 +153,14 @@ def generate_one(request: ImageRequest, credentials: list[dict[str, Any]], setti
                  control: RequestControl | None = None) -> dict[str, Any]:
     """为单张图片非阻塞轮询 CPA 凭证，忙碌账号不会阻塞换号。"""
     control = control or RequestControl(float(settings.get("timeout_seconds") or 30))
-    ordered = rotate_credentials(credentials, index)
+    ordered = order_credentials(
+        credentials,
+        index,
+        credential_key,
+        credential_cooling,
+        follow_cpa_routing=bool(settings.get("follow_cpa_routing", False)),
+        strategy=str(settings.get("routing_strategy") or "round-robin"),
+    )
     errors: list[str] = []
     failure_statuses: list[int] = []
     last_error: HelperError | None = None
@@ -239,12 +247,15 @@ def set_credential_cooldown(key: str, seconds: float) -> None:
 
 
 def rotate_credentials(credentials: list[dict[str, Any]], offset: int) -> list[dict[str, Any]]:
-    """按全局游标轮换凭证起始位置。"""
-    global _credential_cursor
-    with _cursor_lock:
-        start = (_credential_cursor + offset) % len(credentials)
-        _credential_cursor = (_credential_cursor + 1) % len(credentials)
-    return credentials[start:] + credentials[:start]
+    """兼容旧调用的全局扁平轮询入口。"""
+    return order_credentials(
+        credentials,
+        offset,
+        credential_key,
+        credential_cooling,
+        follow_cpa_routing=False,
+        strategy="round-robin",
+    )
 
 
 def generate_with_credential(request: ImageRequest, credential: dict[str, Any], settings: dict[str, Any],

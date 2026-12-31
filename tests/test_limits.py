@@ -13,6 +13,7 @@ import helper.protocol as protocol
 from helper.errors import HelperError
 from helper.limits import classify_assistant_no_image_text, parse_wait_seconds
 from helper.protocol import ImageRequest, generate_one, handle_images
+from helper.routing import reset_routing_state
 
 PNG_1X1 = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
@@ -166,6 +167,7 @@ class LimitTests(unittest.TestCase):
         with protocol._state_lock:
             protocol._credential_locks.clear()
             protocol._cooldowns.clear()
+        reset_routing_state()
 
     def _payload(self, base_url: str, tokens: list[str]) -> dict:
         """构造通用文生图请求载荷。"""
@@ -235,3 +237,47 @@ class LimitTests(unittest.TestCase):
             with patch("helper.control.RequestControl.sleep"):
                 result = handle_images(self._payload(mock.server.base_url, ["tok-neutral"]))
             self.assertEqual(base64.b64decode(json.loads(base64.b64decode(result["body_base64"]))["data"][0]["b64_json"]), PNG_1X1)
+
+    def test_follow_cpa_routing_priority_tiers_and_failover(self) -> None:
+        """开启跟随路由时应先用高优先级层，高优先级冷却后自动回退低优先级层。"""
+        creds = [{"access_token": "tok-low", "priority": 0}, {"access_token": "tok-high", "priority": 10}]
+        picked: list[str] = []
+        with patch("helper.protocol.generate_with_credential",
+                   side_effect=lambda _r, c, _s, _c: (picked.append(c["access_token"]), {"token": c["access_token"]})[1]):
+            generate_one(ImageRequest("a"), creds, {"timeout_seconds": 1, "follow_cpa_routing": True, "routing_strategy": "round-robin"}, 0)
+            generate_one(ImageRequest("b"), creds, {"timeout_seconds": 1, "follow_cpa_routing": True, "routing_strategy": "round-robin"}, 0)
+            protocol.set_credential_cooldown(protocol.credential_key(creds[1]), 60)
+            generate_one(ImageRequest("c"), creds, {"timeout_seconds": 1, "follow_cpa_routing": True, "routing_strategy": "round-robin"}, 0)
+        self.assertEqual(picked, ["tok-high", "tok-high", "tok-low"])
+
+    def test_follow_cpa_routing_fill_first(self) -> None:
+        """fill-first 应固定消耗首个账号，冷却后再切换同层第二个账号。"""
+        creds = [{"access_token": "tok-1", "priority": 5}, {"access_token": "tok-2", "priority": 5}]
+        picked: list[str] = []
+        with patch("helper.protocol.generate_with_credential",
+                   side_effect=lambda _r, c, _s, _c: (picked.append(c["access_token"]), {"token": c["access_token"]})[1]):
+            for _ in range(3):
+                generate_one(ImageRequest("a"), creds, {"timeout_seconds": 1, "follow_cpa_routing": True, "routing_strategy": "fill-first"}, 0)
+            protocol.set_credential_cooldown(protocol.credential_key(creds[0]), 60)
+            generate_one(ImageRequest("b"), creds, {"timeout_seconds": 1, "follow_cpa_routing": True, "routing_strategy": "fill-first"}, 0)
+        self.assertEqual(picked, ["tok-1", "tok-1", "tok-1", "tok-2"])
+
+    def test_follow_cpa_routing_weighted_round_robin(self) -> None:
+        """weighted-round-robin 应按 3:1 权重在 8 次请求中分配为 6 次和 2 次。"""
+        creds = [{"access_token": "tok-heavy", "priority": 0, "weight": 3}, {"access_token": "tok-light", "priority": 0, "weight": 1}]
+        counts = {"tok-heavy": 0, "tok-light": 0}
+        with patch("helper.protocol.generate_with_credential",
+                   side_effect=lambda _r, c, _s, _c: (counts.__setitem__(c["access_token"], counts[c["access_token"]] + 1), {"ok": True})[1]):
+            for _ in range(8):
+                generate_one(ImageRequest("a"), creds, {"timeout_seconds": 1, "follow_cpa_routing": True, "routing_strategy": "weighted-round-robin"}, 0)
+        self.assertEqual(counts, {"tok-heavy": 6, "tok-light": 2})
+
+    def test_follow_cpa_routing_disabled_uses_flat_round_robin(self) -> None:
+        """关闭跟随路由后应忽略优先级执行全量扁平轮询。"""
+        creds = [{"access_token": "tok-high", "priority": 10}, {"access_token": "tok-low", "priority": 0}]
+        picked: list[str] = []
+        with patch("helper.protocol.generate_with_credential",
+                   side_effect=lambda _r, c, _s, _c: (picked.append(c["access_token"]), {"ok": True})[1]):
+            for _ in range(2):
+                generate_one(ImageRequest("a"), creds, {"timeout_seconds": 1, "follow_cpa_routing": False, "routing_strategy": "fill-first"}, 0)
+        self.assertEqual(picked, ["tok-high", "tok-low"])
