@@ -210,14 +210,34 @@ func TestRegistration(t *testing.T) {
 	if registration.Metadata.GitHubRepository != pluginRepositoryURL {
 		t.Fatalf("GitHubRepository = %q, want %q", registration.Metadata.GitHubRepository, pluginRepositoryURL)
 	}
-	if !registration.Capabilities.ModelRouter || !registration.Capabilities.Executor {
-		t.Fatal("缺少路由或执行器能力")
+	if !registration.Capabilities.ModelProvider || !registration.Capabilities.ModelRouter || !registration.Capabilities.Executor {
+		t.Fatal("缺少模型提供、路由或执行器能力")
 	}
 	if registration.Capabilities.ExecutorModelScope != pluginapi.ExecutorModelScopeStatic {
 		t.Fatalf("ExecutorModelScope = %s", registration.Capabilities.ExecutorModelScope)
 	}
 	if len(registration.Capabilities.ExecutorInputFormats) != 1 || registration.Capabilities.ExecutorInputFormats[0] != "openai-image" {
 		t.Fatalf("输入格式异常: %#v", registration.Capabilities.ExecutorInputFormats)
+	}
+}
+
+// TestStaticModels 验证默认与自定义模型名均以 openai-image 类型注册到 CPA。
+func TestStaticModels(t *testing.T) {
+	defaultResp := newImagePlugin(runtimeConfig{}).staticModels()
+	if defaultResp.Provider != pluginID || len(defaultResp.Models) != 1 || defaultResp.Models[0].ID != defaultModel {
+		t.Fatalf("默认模型注册异常: %#v", defaultResp)
+	}
+	if defaultResp.Models[0].Type != "openai-image" || defaultResp.Models[0].Object != "model" || defaultResp.Models[0].OwnedBy != "openai" {
+		t.Fatalf("默认模型元数据异常: %#v", defaultResp.Models[0])
+	}
+	customResp := newImagePlugin(runtimeConfig{Model: "gpt-image-2-web, web-img"}).staticModels()
+	if len(customResp.Models) != 2 || customResp.Models[0].ID != "gpt-image-2-web" || customResp.Models[1].ID != "web-img" {
+		t.Fatalf("自定义模型注册异常: %#v", customResp)
+	}
+	for _, model := range customResp.Models {
+		if model.Type != "openai-image" || len(model.SupportedGenerationMethods) != 1 || model.SupportedGenerationMethods[0] != "images" {
+			t.Fatalf("自定义模型元数据异常: %#v", model)
+		}
 	}
 }
 

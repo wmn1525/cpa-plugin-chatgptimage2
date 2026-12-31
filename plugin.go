@@ -53,6 +53,7 @@ type registration struct {
 }
 
 type capabilities struct {
+	ModelProvider         bool                         `json:"model_provider,omitempty"`
 	ModelRouter           bool                         `json:"model_router"`
 	Executor              bool                         `json:"executor"`
 	ExecutorModelScope    pluginapi.ExecutorModelScope `json:"executor_model_scope"`
@@ -145,6 +146,28 @@ func (p *imagePlugin) shutdown() {
 	}
 }
 
+// staticModels 向 CPA 模型注册表声明配置的网页生图模型名，避免 /v1/images/* 前置校验拒绝自定义别名。
+func (p *imagePlugin) staticModels() pluginapi.ModelResponse {
+	p.mu.RLock()
+	cfg := p.config
+	p.mu.RUnlock()
+	names := cfg.modelNames()
+	models := make([]pluginapi.ModelInfo, 0, len(names))
+	for _, name := range names {
+		models = append(models, pluginapi.ModelInfo{
+			ID:                         name,
+			Object:                     "model",
+			OwnedBy:                    "openai",
+			Type:                       "openai-image",
+			DisplayName:                name + " · ChatGPT Web",
+			SupportedGenerationMethods: []string{"images"},
+			SupportedInputModalities:   []string{"text", "image"},
+			SupportedOutputModalities:  []string{"image"},
+		})
+	}
+	return pluginapi.ModelResponse{Provider: pluginID, Models: models}
+}
+
 // routeModel 仅劫持两个 Images API 上匹配配置模型名的请求。
 func (p *imagePlugin) routeModel(req pluginapi.ModelRouteRequest) pluginapi.ModelRouteResponse {
 	p.mu.RLock()
@@ -198,6 +221,7 @@ func registrationInfo() registration {
 			},
 		},
 		Capabilities: capabilities{
+			ModelProvider:         true,
 			ModelRouter:           true,
 			Executor:              true,
 			ExecutorModelScope:    pluginapi.ExecutorModelScopeStatic,

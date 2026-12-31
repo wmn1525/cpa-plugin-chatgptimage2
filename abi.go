@@ -155,6 +155,8 @@ func handleABIMethod(method string, request []byte) ([]byte, error) {
 		return nil, fmt.Errorf("插件尚未注册")
 	}
 	switch method {
+	case pluginabi.MethodModelStatic, pluginabi.MethodModelForAuth:
+		return okEnvelope(plugin.staticModels())
 	case pluginabi.MethodModelRoute:
 		req, err := decodeRequest[rpcModelRouteRequest](request)
 		if err != nil {

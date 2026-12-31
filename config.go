@@ -58,15 +58,19 @@ func normalizeModels(raw string) string {
 	return strings.Join(models, ",")
 }
 
+// modelNames 返回配置中规范化后的模型名列表，默认包含 gpt-image-2。
+func (c runtimeConfig) modelNames() []string {
+	return strings.Split(normalizeModels(c.Model), ",")
+}
+
 // matchesModel 判断请求模型名是否命中配置中的任意别名。
 func (c runtimeConfig) matchesModel(requested string) bool {
 	target := strings.ToLower(strings.TrimSpace(requested))
 	if target == "" {
 		return false
 	}
-	configured := normalizeModels(c.Model)
-	for _, part := range strings.Split(configured, ",") {
-		if strings.ToLower(strings.TrimSpace(part)) == target {
+	for _, name := range c.modelNames() {
+		if strings.ToLower(name) == target {
 			return true
 		}
 	}
