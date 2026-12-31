@@ -17,6 +17,11 @@ from PIL import Image
 
 from helper.control import RequestControl
 from helper.errors import HelperError, UpstreamError
+from helper.limits import (
+    classify_assistant_no_image_text,
+    extract_conversation_diagnostics,
+    raise_for_no_image_text,
+)
 from helper.pow import build_legacy_requirements_token, build_proof_token, parse_pow_resources
 from helper.turnstile import solve_turnstile_token
 
@@ -56,6 +61,8 @@ class WebImageBackend:
         options: dict[str, Any] = {"impersonate": "chrome110", "verify": True}
         if proxy_url:
             options["proxy"] = proxy_url
+        self._session_options = dict(options)
+        self._cf_cookies = cf_cookies
         self.session = requests.Session(**options)
         self.control.register(self.session)
         self.session.headers.update({
@@ -246,10 +253,53 @@ class WebImageBackend:
             extra["X-Oai-Turn-Trace-Id"] = str(uuid.uuid4())
         return self._headers(path, extra)
 
+    def fetch_conversation(self, conversation_id: str, timeout: float = 60.0) -> dict[str, Any]:
+        """读取单次 conversation 文档 JSON。"""
+        path = f"/backend-api/conversation/{conversation_id}"
+        response = self.session.get(self.base_url + path, headers=self._headers(path, {"Accept": "application/json"}),
+                                    timeout=self.control.timeout(timeout))
+        self._check(response, path)
+        payload = response.json()
+        if contains_invalid_token_error(payload):
+            raise UpstreamError("CPA 凭证在图片轮询阶段失效", 401, False)
+        return payload
+
+    def check_tasks_error(self, conversation_id: str) -> str:
+        """尽力查询 /backend-api/tasks 中当前会话的生图失败信息。"""
+        if not conversation_id:
+            return ""
+        path = "/backend-api/tasks"
+        try:
+            response = self.session.get(self.base_url + path,
+                                        headers=self._headers(path, {"Accept": "application/json"}),
+                                        timeout=self.control.timeout(15))
+            if response.status_code >= 400:
+                return ""
+            tasks = (response.json() or {}).get("tasks") or []
+        except Exception:
+            return ""
+        for task in tasks:
+            if not isinstance(task, dict):
+                continue
+            cid = str(task.get("conversation_id") or task.get("original_conversation_id") or "")
+            if cid and cid != conversation_id:
+                continue
+            img_msg = task.get("image_gen_message")
+            if not isinstance(img_msg, dict):
+                continue
+            meta = img_msg.get("metadata") if isinstance(img_msg.get("metadata"), dict) else {}
+            if not meta.get("is_error"):
+                continue
+            parts = ((img_msg.get("content") or {}).get("parts")) or []
+            text = "".join(p for p in parts if isinstance(p, str)).strip()
+            return text or "ChatGPT 网页图像生成失败"
+        return ""
+
     def poll_image_references(self, conversation_id: str, file_ids: list[str], sediment_ids: list[str],
-                              timeout: float) -> tuple[list[str], list[str]]:
-        """轮询 conversation 文档直到出现可下载图片引用。"""
+                              timeout: float, excluded_ids: set[str] | None = None) -> tuple[list[str], list[str]]:
+        """轮询 conversation 文档直到出现可下载图片引用或明确失败/限流。"""
         deadline = time.monotonic() + timeout
+        ignored = excluded_ids or set()
         if not file_ids and not sediment_ids:
             self.control.sleep(min(5.0, max(0.0, timeout)))
         attempt = 0
@@ -267,10 +317,18 @@ class WebImageBackend:
             if contains_invalid_token_error(payload):
                 raise UpstreamError("CPA 凭证在图片轮询阶段失效", 401, False)
             found_files, found_sediments, _ = extract_references(payload)
-            append_unique(file_ids, found_files)
-            append_unique(sediment_ids, found_sediments)
+            append_unique(file_ids, [value for value in found_files if value not in ignored])
+            append_unique(sediment_ids, [value for value in found_sediments if value not in ignored])
             if file_ids or sediment_ids:
                 return file_ids, sediment_ids
+            error_text, assistant_text = extract_conversation_diagnostics(payload)
+            if error_text:
+                raise_for_no_image_text(error_text, force_error=True)
+            if assistant_text and classify_assistant_no_image_text(assistant_text).kind != "unknown":
+                raise_for_no_image_text(assistant_text)
+            task_error = self.check_tasks_error(conversation_id)
+            if task_error:
+                raise_for_no_image_text(task_error, force_error=True)
             self.control.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
         raise HelperError("ChatGPT 网页生图轮询超时", 504, "image_timeout")
 
@@ -299,13 +357,38 @@ class WebImageBackend:
                 images.append(response.content)
         return images
 
-    def delete_conversation(self, conversation_id: str) -> None:
-        """把生图会话设为不可见。"""
+    def _cleanup_session(self) -> requests.Session:
+        """创建不绑定 RequestControl 的临时会话，用于在超时或取消后清理官网对话。"""
+        session = requests.Session(**self._session_options)
+        session.headers.update(self.session.headers)
+        for cookie in self.session.cookies:
+            session.cookies.set(cookie.name, cookie.value, domain=cookie.domain or "chatgpt.com")
+        if self._cf_cookies:
+            for part in self._cf_cookies.split(";"):
+                name, separator, value = part.strip().partition("=")
+                if separator and name:
+                    session.cookies.set(name, value, domain="chatgpt.com")
+        return session
+
+    def delete_conversation(self, conversation_id: str, timeout: float = 10.0) -> None:
+        """把生图会话设为不可见；请求超时或已取消时使用独立短超时会话尝试清理。"""
         path = f"/backend-api/conversation/{conversation_id}"
-        response = self.session.patch(self.base_url + path,
-                                      headers=self._headers(path, {"Content-Type": "application/json"}),
-                                      json={"is_visible": False}, timeout=self.control.timeout(60))
-        self._check(response, path)
+        headers = self._headers(path, {"Content-Type": "application/json"})
+        url = self.base_url + path
+        body = {"is_visible": False}
+        if not self.control.expired():
+            try:
+                response = self.session.patch(url, headers=headers, json=body, timeout=timeout)
+                self._check(response, path)
+                return
+            except Exception:
+                pass
+        session = self._cleanup_session()
+        try:
+            response = session.patch(url, headers=headers, json=body, timeout=timeout)
+            self._check(response, path)
+        finally:
+            session.close()
 
 
 def decode_data_url(value: str) -> bytes:

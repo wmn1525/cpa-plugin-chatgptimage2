@@ -6,9 +6,12 @@ plugins:
     cpaimage:
       enabled: true
       priority: 100
+      model: "gpt-image-2"
       base_url: "https://chatgpt.com"
       request_timeout: "20m"
       proxy_url: ""
       cf_cookies: ""
       cleanup_conversation: true
+      follow_cpa_routing: true
+      routing_strategy: "auto"
       # 商店构建已内嵌助手；只有调试外部助手时才配置 helper_path。

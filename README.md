@@ -43,11 +43,14 @@ plugins:
     cpaimage:
       enabled: true
       priority: 100
+      model: "gpt-image-2"
       base_url: "https://chatgpt.com"
       request_timeout: "20m"
       proxy_url: ""
       cf_cookies: ""
       cleanup_conversation: true
+      follow_cpa_routing: true
+      routing_strategy: "auto"
 ```
 
 Normal installations do not set `helper_path`. Set an absolute path only when debugging an external helper, for example:
@@ -62,11 +65,14 @@ helper_path: "C:/CLIProxyAPI/plugins/windows/amd64/cpaimage-helper.exe"
 |---|---|---|---|
 | `enabled` | boolean | `true` | Enables or disables this plugin. |
 | `priority` | integer | `100` | CPA plugin routing priority. |
+| `model` | string | `gpt-image-2` | Model name(s) routed to this plugin (comma-separated aliases, e.g. `gpt-image-2-web`). |
 | `base_url` | string | `https://chatgpt.com` | ChatGPT web upstream or local mock service. |
 | `request_timeout` | duration | `20m` | Total timeout for one image request. |
 | `proxy_url` | string | empty | HTTP, HTTPS, or SOCKS5 proxy. |
 | `cf_cookies` | string | empty | Optional Cloudflare cookie string. |
-| `cleanup_conversation` | boolean | `true` | Removes the generated web conversation after success. |
+| `cleanup_conversation` | boolean | `true` | Removes the generated web conversation after each request (success, error, or timeout). |
+| `follow_cpa_routing` | boolean | `true` | Follows CPA routing priority tiers, weights, and same-tier strategy; set `false` for flat round-robin across all accounts. |
+| `routing_strategy` | enum | `auto` | Same-tier strategy: `auto` (reads CPA `routing.strategy`), `round-robin`, `weighted-round-robin`, or `fill-first`. |
 | `helper_path` | string | embedded helper | Advanced override: absolute or working-directory-relative external helper path. |
 
 A credential-level `proxy_url` takes precedence over the global plugin proxy.

@@ -19,6 +19,13 @@ from PIL import Image
 from helper.backend import WebImageBackend, extract_conversation_id, extract_references
 from helper.control import RequestControl
 from helper.errors import HelperError, UpstreamError
+from helper.limits import (
+    classify_assistant_no_image_text,
+    extract_conversation_diagnostics,
+    extract_sse_assistant_text,
+    raise_for_no_image_text,
+)
+from helper.routing import order_credentials, reset_routing_state
 
 _cursor_lock = threading.Lock()
 _state_lock = threading.Lock()
@@ -32,6 +39,7 @@ class ImageRequest:
     """保存标准化后的 Images API 请求。"""
 
     prompt: str
+    model: str = "gpt-image-2"
     n: int = 1
     size: str = "1024x1024"
     quality: str = "auto"
@@ -46,7 +54,7 @@ def handle_images(payload: dict[str, Any], control: RequestControl | None = None
     control = control or RequestControl(float(payload.get("timeout_seconds") or 30))
     request = parse_image_request(base64.b64decode(payload.get("body_base64") or ""),
                                   str(payload.get("content_type") or ""), bool(payload.get("stream")),
-                                  str(payload.get("request_path") or ""))
+                                  str(payload.get("request_path") or ""), str(payload.get("model") or ""))
     credentials = list(payload.get("credentials") or [])
     if not credentials:
         raise HelperError("CPA 中没有可用凭证", 503, "no_credentials")
@@ -61,7 +69,7 @@ def handle_images(payload: dict[str, Any], control: RequestControl | None = None
     data = [item for item in results if item is not None]
     created = int(time.time())
     if request.stream:
-        chunk = {"object": "image.generation.result", "created": created, "model": "gpt-image-2",
+        chunk = {"object": "image.generation.result", "created": created, "model": request.model or "gpt-image-2",
                  "index": 1, "total": len(data), "data": data}
         body = "data: " + json.dumps(chunk, ensure_ascii=False, separators=(",", ":")) + "\n\ndata: [DONE]\n\n"
         content_type = "text/event-stream"
@@ -72,14 +80,17 @@ def handle_images(payload: dict[str, Any], control: RequestControl | None = None
             "body_base64": base64.b64encode(body.encode()).decode()}
 
 
-def parse_image_request(body: bytes, content_type: str, stream_override: bool, request_path: str = "") -> ImageRequest:
+def parse_image_request(body: bytes, content_type: str, stream_override: bool, request_path: str = "",
+                        model_override: str = "") -> ImageRequest:
     """解析 JSON 或 multipart Images API 请求。"""
+    fallback_model = model_override.strip() or "gpt-image-2"
     if content_type.lower().startswith("multipart/form-data"):
         values, files = parse_multipart(body, content_type)
         prompt = first(values.get("prompt"))
+        model = first(values.get("model")).strip() or fallback_model
         images = files.get("image[]", []) or files.get("image", [])
         masks = files.get("mask", [])
-        request = ImageRequest(prompt=prompt, n=parse_int(first(values.get("n")), 1),
+        request = ImageRequest(prompt=prompt, model=model, n=parse_int(first(values.get("n")), 1),
                                size=first(values.get("size")) or "1024x1024",
                                quality=first(values.get("quality")) or "auto",
                                response_format=first(values.get("response_format")) or "b64_json",
@@ -90,6 +101,7 @@ def parse_image_request(body: bytes, content_type: str, stream_override: bool, r
             value = json.loads(body or b"{}")
         except json.JSONDecodeError as exc:
             raise HelperError(f"请求 JSON 无效: {exc}", 400, "invalid_request") from exc
+        model = str(value.get("model") or "").strip() or fallback_model
         images: list[str] = []
         for item in value.get("images") or []:
             if isinstance(item, dict) and item.get("image_url"):
@@ -102,7 +114,7 @@ def parse_image_request(body: bytes, content_type: str, stream_override: bool, r
         mask = value.get("mask")
         if isinstance(mask, dict) and mask.get("image_url"):
             masks.append(str(mask["image_url"]))
-        request = ImageRequest(prompt=str(value.get("prompt") or ""), n=parse_int(value.get("n"), 1),
+        request = ImageRequest(prompt=str(value.get("prompt") or ""), model=model, n=parse_int(value.get("n"), 1),
                                size=str(value.get("size") or "1024x1024"),
                                quality=str(value.get("quality") or "auto"),
                                response_format=str(value.get("response_format") or "b64_json"),
@@ -141,7 +153,14 @@ def generate_one(request: ImageRequest, credentials: list[dict[str, Any]], setti
                  control: RequestControl | None = None) -> dict[str, Any]:
     """为单张图片非阻塞轮询 CPA 凭证，忙碌账号不会阻塞换号。"""
     control = control or RequestControl(float(settings.get("timeout_seconds") or 30))
-    ordered = rotate_credentials(credentials, index)
+    ordered = order_credentials(
+        credentials,
+        index,
+        credential_key,
+        credential_cooling,
+        follow_cpa_routing=bool(settings.get("follow_cpa_routing", False)),
+        strategy=str(settings.get("routing_strategy") or "round-robin"),
+    )
     errors: list[str] = []
     failure_statuses: list[int] = []
     last_error: HelperError | None = None
@@ -175,10 +194,12 @@ def generate_one(request: ImageRequest, credentials: list[dict[str, Any]], setti
                 if exc.status_code in (401, 403):
                     set_credential_cooldown(key, 300)
                 elif exc.status_code == 429:
-                    set_credential_cooldown(key, 120)
+                    set_credential_cooldown(key, exc.cooldown_seconds or 120)
                 elif exc.retryable:
-                    set_credential_cooldown(key, 30)
+                    set_credential_cooldown(key, exc.cooldown_seconds or 30)
             except HelperError as exc:
+                if exc.status_code == 400:
+                    raise
                 errors.append(str(exc))
                 failure_statuses.append(exc.status_code)
                 last_error = exc
@@ -196,6 +217,8 @@ def generate_one(request: ImageRequest, credentials: list[dict[str, Any]], setti
         raise HelperError("等待可用 CPA 凭证或网页生图执行超时", 504, "image_timeout")
     if failure_statuses and all(status in (401, 403) for status in failure_statuses):
         raise HelperError(str(last_error), 401, "credential_expired")
+    if failure_statuses and all(status == 429 for status in failure_statuses):
+        raise HelperError(str(last_error), 429, last_error.code if last_error else "rate_limit_exceeded")
     raise HelperError(errors[-1] if errors else "全部 CPA 凭证均忙碌或不可用", 503, "all_credentials_failed")
 
 
@@ -224,12 +247,15 @@ def set_credential_cooldown(key: str, seconds: float) -> None:
 
 
 def rotate_credentials(credentials: list[dict[str, Any]], offset: int) -> list[dict[str, Any]]:
-    """按全局游标轮换凭证起始位置。"""
-    global _credential_cursor
-    with _cursor_lock:
-        start = (_credential_cursor + offset) % len(credentials)
-        _credential_cursor = (_credential_cursor + 1) % len(credentials)
-    return credentials[start:] + credentials[:start]
+    """兼容旧调用的全局扁平轮询入口。"""
+    return order_credentials(
+        credentials,
+        offset,
+        credential_key,
+        credential_cooling,
+        follow_cpa_routing=False,
+        strategy="round-robin",
+    )
 
 
 def generate_with_credential(request: ImageRequest, credential: dict[str, Any], settings: dict[str, Any],
@@ -246,26 +272,47 @@ def generate_with_credential(request: ImageRequest, credential: dict[str, Any], 
             normalized_images = composite_masks(normalized_images, normalized_masks)
         references = [backend.upload_image(value, f"image_{number}.png")
                       for number, value in enumerate(normalized_images, start=1)]
+        # 上传后的输入图会随用户消息回显在 SSE 和会话历史中，必须排除以免被当成生成结果返回。
+        input_file_ids = {str(item.get("file_id") or "") for item in references if item.get("file_id")}
         backend.bootstrap()
         requirements = backend.get_requirements()
         conduit = backend.prepare_conversation(request.prompt, requirements)
-        events = list(backend.start_generation(request.prompt, requirements, conduit, references))
         files: list[str] = []
         sediments: list[str] = []
         direct_images: list[str] = []
-        for event in events:
+        assistant_chunks: list[str] = []
+        error_chunks: list[str] = []
+        # 边收边读 SSE，确保中途报错或超时前也能立刻记录 conversation_id 以便 finally 清理。
+        for event in backend.start_generation(request.prompt, requirements, conduit, references):
             conversation_id = conversation_id or extract_conversation_id(event)
             found_files, found_sediments, found_images = extract_references(event)
-            append_unique(files, found_files)
-            append_unique(sediments, found_sediments)
+            append_unique(files, [value for value in found_files if value not in input_file_ids])
+            append_unique(sediments, [value for value in found_sediments if value not in input_file_ids])
             append_unique(direct_images, found_images)
+            text_piece, is_error = extract_sse_assistant_text(event)
+            if text_piece:
+                (error_chunks if is_error else assistant_chunks).append(text_piece)
         if direct_images:
             raw = base64.b64decode(direct_images[0])
         else:
             if not conversation_id:
                 raise HelperError("上游 SSE 未返回 conversation_id")
             if not files and not sediments:
-                files, sediments = backend.poll_image_references(conversation_id, files, sediments, control.timeout())
+                sse_error = "".join(error_chunks).strip()
+                sse_text = "".join(assistant_chunks).strip()
+                if sse_error or classify_assistant_no_image_text(sse_text).kind != "unknown":
+                    snapshot = backend.fetch_conversation(conversation_id, timeout=30)
+                    snap_files, snap_sediments, _ = extract_references(snapshot)
+                    append_unique(files, [value for value in snap_files if value not in input_file_ids])
+                    append_unique(sediments, [value for value in snap_sediments if value not in input_file_ids])
+                    if not files and not sediments:
+                        conv_err, conv_text = extract_conversation_diagnostics(snapshot)
+                        raise_for_no_image_text(sse_error or conv_err or sse_text or conv_text,
+                                                force_error=bool(sse_error or conv_err))
+            if not files and not sediments:
+                files, sediments = backend.poll_image_references(
+                    conversation_id, files, sediments, control.timeout(), excluded_ids=input_file_ids
+                )
             images = backend.download_images(conversation_id, files, sediments)
             if not images:
                 raise HelperError("上游完成但未取得图片结果")
@@ -273,7 +320,7 @@ def generate_with_credential(request: ImageRequest, credential: dict[str, Any], 
         encoded = base64.b64encode(raw).decode()
         item = {"revised_prompt": request.prompt}
         if request.response_format == "url":
-            item["url"] = "data:image/png;base64," + encoded
+            item["url"] = f"data:{image_mime_type(raw)};base64," + encoded
         else:
             item["b64_json"] = encoded
         return item
@@ -290,6 +337,19 @@ def generate_with_credential(request: ImageRequest, credential: dict[str, Any], 
             except Exception:
                 pass
         backend.close()
+
+
+def image_mime_type(raw: bytes) -> str:
+    """按文件头识别上游返回的真实图片类型，避免 url 模式标错 MIME。"""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return "image/png"
 
 
 def normalize_image_source(backend: WebImageBackend, value: str) -> str:

@@ -11,9 +11,11 @@ class HelperError(RuntimeError):
 
 
 class UpstreamError(HelperError):
-    """保存 ChatGPT 上游状态与可重试属性。"""
+    """保存 ChatGPT 上游状态、可重试属性与动态冷却时长。"""
 
-    def __init__(self, message: str, status_code: int, retryable: bool = False) -> None:
-        super().__init__(message, status_code, "upstream_error")
+    def __init__(self, message: str, status_code: int, retryable: bool = False,
+                 code: str = "upstream_error", cooldown_seconds: float | None = None) -> None:
+        super().__init__(message, status_code, code)
         self.retryable = retryable
+        self.cooldown_seconds = cooldown_seconds
 

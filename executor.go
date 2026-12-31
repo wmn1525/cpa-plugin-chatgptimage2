@@ -9,6 +9,7 @@ import (
 )
 
 type helperExecutionRequest struct {
+	Model               string             `json:"model,omitempty"`
 	RequestPath         string             `json:"request_path"`
 	BodyBase64          string             `json:"body_base64"`
 	ContentType         string             `json:"content_type"`
@@ -19,6 +20,8 @@ type helperExecutionRequest struct {
 	ProxyURL            string             `json:"proxy_url,omitempty"`
 	CFCookies           string             `json:"cf_cookies,omitempty"`
 	CleanupConversation bool               `json:"cleanup_conversation"`
+	FollowCPARouting    bool               `json:"follow_cpa_routing"`
+	RoutingStrategy     string             `json:"routing_strategy,omitempty"`
 }
 
 type helperExecutionResult struct {
@@ -42,7 +45,12 @@ func (p *imagePlugin) executeHelper(req rpcExecutorRequest) (executionResult, er
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.RequestTimeout)
 	defer cancel()
+	routingStrategy := routingStrategyRoundRobin
+	if cfg.FollowCPARouting {
+		routingStrategy = resolveHostRoutingStrategy(cfg.RoutingStrategy)
+	}
 	payload := helperExecutionRequest{
+		Model:               req.Model,
 		RequestPath:         metadataString(req.Metadata, "request_path"),
 		BodyBase64:          base64.StdEncoding.EncodeToString(req.Payload),
 		ContentType:         req.Headers.Get("Content-Type"),
@@ -52,6 +60,8 @@ func (p *imagePlugin) executeHelper(req rpcExecutorRequest) (executionResult, er
 		ProxyURL:            cfg.ProxyURL,
 		CFCookies:           cfg.CFCookies,
 		CleanupConversation: cfg.CleanupConversation,
+		FollowCPARouting:    cfg.FollowCPARouting,
+		RoutingStrategy:     routingStrategy,
 	}
 	var response helperExecutionResult
 	var previousCredentials []helperCredential

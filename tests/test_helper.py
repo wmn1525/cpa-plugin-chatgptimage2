@@ -24,6 +24,11 @@ from helper.pow import build_legacy_requirements_token, parse_pow_resources
 PNG_1X1 = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 )
+INPUT_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+)
+GIF_1X1 = base64.b64decode("R0lGODdhAQABAIEAAAD/AAAAAAAAAAAAACwAAAAAAQABAAAIBAABBAQAOw==")
+INPUT_FILE_ID = "file_00000000bbbbbbbbbbbbbbbbbbbbbbbb"
 OUTPUT_FILE_ID = "file_00000000aaaaaaaaaaaaaaaaaaaaaaaa"
 
 
@@ -35,9 +40,12 @@ class MockChatGPTHandler(BaseHTTPRequestHandler):
 
     def _json(self, value: object, status: int = 200) -> None:
         """发送 JSON 响应。"""
-        raw = json.dumps(value).encode()
+        self._send(json.dumps(value).encode(), "application/json", status)
+
+    def _send(self, raw: bytes, content_type: str, status: int = 200) -> None:
+        """发送带长度头的原始 HTTP 响应。"""
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -70,18 +78,15 @@ class MockChatGPTHandler(BaseHTTPRequestHandler):
         self._record_auth()
         if self.path == "/":
             raw = b'<html data-build="mock"><script src="/c/mock/_script.js"></script></html>'
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html")
-            self.end_headers()
-            self.wfile.write(raw)
+            self._send(raw, "text/html")
         elif self.path == f"/backend-api/files/{OUTPUT_FILE_ID}/download":
             self._json({"download_url": self.server.base_url + "/image.png"})
+        elif self.path == f"/backend-api/files/{INPUT_FILE_ID}/download":
+            self._json({"download_url": self.server.base_url + "/input.png"})
         elif self.path == "/image.png":
-            self.send_response(200)
-            self.send_header("Content-Type", "image/png")
-            self.send_header("Content-Length", str(len(PNG_1X1)))
-            self.end_headers()
-            self.wfile.write(PNG_1X1)
+            self._send(getattr(self.server, "output_bytes", PNG_1X1), "image/png")
+        elif self.path == "/input.png":
+            self._send(INPUT_PNG, "image/png")
         elif self.path == "/__test__/auth-count":
             with self.server.auth_lock:
                 count = len(self.server.seen_authorizations)
@@ -93,12 +98,18 @@ class MockChatGPTHandler(BaseHTTPRequestHandler):
         elif self.path.startswith("/backend-api/conversation/"):
             with self.server.poll_lock:
                 status = self.server.poll_statuses.pop(0) if self.server.poll_statuses else 200
+                self.server.poll_count += 1
+                poll_count = self.server.poll_count
             if status != 200:
                 self._json({"temporary": True}, status)
                 return
-            self._json({"conversation_id": "conv_mock", "mapping": {"x": {"message": {
-                "author": {"role": "tool"}, "metadata": {"async_task_type": "image_gen"},
-                "content": {"parts": [f"file-service://{OUTPUT_FILE_ID}"]}}}}})
+            mapping = {"u": {"message": {"author": {"role": "user"},
+                "content": {"parts": [f"file-service://{INPUT_FILE_ID}", "edit"]}}}}
+            if not (self.server.poll_only_edit and poll_count == 1):
+                mapping["x"] = {"message": {"author": {"role": "tool"},
+                    "metadata": {"async_task_type": "image_gen"},
+                    "content": {"parts": [f"file-service://{OUTPUT_FILE_ID}"]}}}
+            self._json({"conversation_id": "conv_mock", "mapping": mapping})
         else:
             self._json({}, 404)
 
@@ -106,8 +117,7 @@ class MockChatGPTHandler(BaseHTTPRequestHandler):
         """处理 Sentinel、上传和 conversation 请求。"""
         self._record_auth()
         length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
+        body = self.rfile.read(length) if length else b""
         if self.path.endswith("/chat-requirements/prepare"):
             self._json({"prepare_token": "prepare", "proofofwork": {"required": False},
                         "turnstile": {"required": False}})
@@ -119,30 +129,29 @@ class MockChatGPTHandler(BaseHTTPRequestHandler):
             if self._credential_expired():
                 if self.server.expire_credential_mode == "sse":
                     payload = {"type": "error", "error": {"code": "token_invalidated"}}
-                    raw = ("data: " + json.dumps(payload) + "\n\ndata: [DONE]\n\n").encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                    self.send_header("Content-Length", str(len(raw)))
-                    self.end_headers()
-                    self.wfile.write(raw)
+                    self._send(("data: " + json.dumps(payload) + "\n\ndata: [DONE]\n\n").encode(), "text/event-stream")
                     return
                 self._json({"expired": True}, 401)
                 return
             delay = float(getattr(self.server, "generation_delay", 0))
             if delay > 0:
                 time.sleep(delay)
-            payload = {"conversation_id": "conv_mock", "message": {
-                "author": {"role": "tool"}, "metadata": {"async_task_type": "image_gen"},
-                "content": {"parts": [f"file-service://{OUTPUT_FILE_ID}"]}}}
-            raw = ("data: " + json.dumps(payload) + "\n\ndata: [DONE]\n\n").encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            has_ref = b"file-service:" in body
+            frames = []
+            if self.server.fail_after_conv_id:
+                frames = [{"conversation_id": "conv_mock", "message": {"author": {"role": "user"}, "content": {"parts": ["hi"]}}},
+                          {"type": "error", "error": {"code": "token_invalidated"}}]
+            else:
+                if has_ref:
+                    frames.append({"conversation_id": "conv_mock", "message": {"author": {"role": "user"},
+                        "content": {"parts": [f"file-service://{INPUT_FILE_ID}", "edit"]}}})
+                if not (has_ref and self.server.poll_only_edit):
+                    frames.append({"conversation_id": "conv_mock", "message": {"author": {"role": "tool"},
+                        "metadata": {"async_task_type": "image_gen"}, "content": {"parts": [f"file-service://{OUTPUT_FILE_ID}"]}}})
+            self._send(("".join("data: " + json.dumps(f) + "\n\n" for f in frames) + "data: [DONE]\n\n").encode(), "text/event-stream")
         elif self.path == "/backend-api/files":
-            self._json({"file_id": "file_input", "upload_url": self.server.base_url + "/upload"})
-        elif self.path == "/backend-api/files/file_input/uploaded":
+            self._json({"file_id": INPUT_FILE_ID, "upload_url": self.server.base_url + "/upload"})
+        elif self.path == f"/backend-api/files/{INPUT_FILE_ID}/uploaded":
             self._json({"ok": True})
         elif self.path == "/__test__/expire-first":
             self.server.expire_first_credential = True
@@ -158,18 +167,15 @@ class MockChatGPTHandler(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:
         """接收模拟对象存储图片上传。"""
         self._record_auth()
-        length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
-        self.send_response(201)
-        self.end_headers()
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(201); self.end_headers()
 
     def do_PATCH(self) -> None:
         """接收会话隐藏请求。"""
         self._record_auth()
-        length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        with self.server.poll_lock:
+            self.server.deleted_conversations.append(self.path)
         self._json({"ok": True})
 
 
@@ -181,6 +187,10 @@ class MockServer:
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), MockChatGPTHandler)
         self.server.base_url = f"http://127.0.0.1:{self.server.server_port}"
         self.server.generation_delay = 0
+        self.server.output_bytes = PNG_1X1
+        self.server.poll_only_edit = self.server.fail_after_conv_id = False
+        self.server.poll_count = 0
+        self.server.deleted_conversations = []
         self.server.poll_lock = threading.Lock()
         self.server.poll_statuses = []
         self.server.auth_lock = threading.Lock()
@@ -242,26 +252,60 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(read_frame(stream)["id"], 1)
         self.assertEqual(struct.unpack(">I", stream.getvalue()[:4])[0], len(stream.getvalue()) - 4)
 
+    def _mock_payload(self, base_url: str, path: str, body: dict, **extra: object) -> dict:
+        """构造模拟上游请求载荷。"""
+        payload = {"credentials": [{"access_token": "fake-token"}], "base_url": base_url,
+                   "timeout_seconds": 30, "cleanup_conversation": True, "content_type": "application/json",
+                   "stream": False, "request_path": path, "body_base64": base64.b64encode(json.dumps(body).encode()).decode()}
+        payload.update(extra)
+        return payload
+
     def test_mock_generation_and_edit(self) -> None:
         """模拟上游应跑通文生图和图片编辑完整流程。"""
         with MockServer() as mock:
-            base = {"credentials": [{"access_token": "fake-token", "auth_index": "1"}],
-                    "base_url": mock.server.base_url, "timeout_seconds": 30,
-                    "cleanup_conversation": True, "content_type": "application/json", "stream": False}
-            generation = dict(base)
-            generation["request_path"] = "/v1/images/generations"
-            generation["body_base64"] = base64.b64encode(b'{"prompt":"cat"}').decode()
-            result = handle_images(generation)
-            body = json.loads(base64.b64decode(result["body_base64"]))
-            self.assertTrue(body["data"][0]["b64_json"])
+            gen = handle_images(self._mock_payload(mock.server.base_url, "/v1/images/generations", {"prompt": "cat"}))
+            self.assertTrue(json.loads(base64.b64decode(gen["body_base64"]))["data"][0]["b64_json"])
+            edit_body = {"prompt": "edit", "images": [{"image_url": "data:image/png;base64," + base64.b64encode(INPUT_PNG).decode()}]}
+            res = handle_images(self._mock_payload(mock.server.base_url, "/v1/images/edits", edit_body))
+            self.assertEqual(res["status_code"], 200)
+            self.assertEqual(base64.b64decode(json.loads(base64.b64decode(res["body_base64"]))["data"][0]["b64_json"]), PNG_1X1)
 
-            edit = dict(base)
-            edit["request_path"] = "/v1/images/edits"
-            raw = json.dumps({"prompt": "edit", "images": [{"image_url":
-                "data:image/png;base64," + base64.b64encode(PNG_1X1).decode()}]}).encode()
-            edit["body_base64"] = base64.b64encode(raw).decode()
-            result = handle_images(edit)
-            self.assertEqual(result["status_code"], 200)
+    def test_edit_poll_excludes_uploaded_input_file_id(self) -> None:
+        """轮询会话历史时应排除已上传原图 ID，等待生成图出现。"""
+        with MockServer() as mock:
+            mock.server.poll_only_edit = True
+            edit_body = {"prompt": "edit", "images": [{"image_url": "data:image/png;base64," + base64.b64encode(INPUT_PNG).decode()}]}
+            with patch("helper.control.RequestControl.sleep"):
+                res = handle_images(self._mock_payload(mock.server.base_url, "/v1/images/edits", edit_body))
+            self.assertGreaterEqual(mock.server.poll_count, 2)
+            self.assertEqual(base64.b64decode(json.loads(base64.b64decode(res["body_base64"]))["data"][0]["b64_json"]), PNG_1X1)
+
+    def test_url_format_uses_real_image_mime(self) -> None:
+        """url 模式应按真实文件头标注 MIME，避免 GIF 被标成 PNG。"""
+        with MockServer() as mock:
+            mock.server.output_bytes = GIF_1X1
+            res = handle_images(self._mock_payload(mock.server.base_url, "/v1/images/generations", {"prompt": "cat", "response_format": "url"}))
+            self.assertTrue(json.loads(base64.b64decode(res["body_base64"]))["data"][0]["url"].startswith("data:image/gif;base64,"))
+
+    def test_stream_echoes_custom_model_name(self) -> None:
+        """流式响应应回显请求或配置传入的自定义模型名。"""
+        with MockServer() as mock:
+            res = handle_images(self._mock_payload(mock.server.base_url, "/v1/images/generations",
+                                                   {"prompt": "cat", "model": "gpt-image-2-web"}, stream=True, model="gpt-image-2-web"))
+            chunk = json.loads(base64.b64decode(res["body_base64"]).decode().splitlines()[0].removeprefix("data: "))
+            self.assertEqual(chunk["model"], "gpt-image-2-web")
+
+    def test_cleanup_runs_on_error_and_timeout(self) -> None:
+        """SSE 中途报错及请求超时/取消后仍应清理官网会话。"""
+        with MockServer() as mock:
+            mock.server.fail_after_conv_id = True
+            with self.assertRaises(HelperError):
+                handle_images(self._mock_payload(mock.server.base_url, "/v1/images/generations", {"prompt": "cat"}))
+            self.assertEqual(mock.server.deleted_conversations, ["/backend-api/conversation/conv_mock"])
+            mock.server.deleted_conversations.clear()
+            control = RequestControl(10); backend = WebImageBackend("fake-token", mock.server.base_url, control)
+            control.cancel(); backend.delete_conversation("conv_mock"); backend.close()
+            self.assertEqual(mock.server.deleted_conversations, ["/backend-api/conversation/conv_mock"])
 
     def test_busy_credential_switches_immediately(self) -> None:
         """首选凭证忙碌时应立即尝试其他账号而不是阻塞。"""
@@ -450,6 +494,6 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(overlap, [])
         self.assertGreaterEqual(peak, 2)
 
-
+from tests.test_limits import LimitTests  # noqa: E402,F401
 if __name__ == "__main__":
     unittest.main()

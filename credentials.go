@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -14,6 +15,44 @@ type helperCredential struct {
 	AccessToken string `json:"access_token"`
 	Email       string `json:"email,omitempty"`
 	ProxyURL    string `json:"proxy_url,omitempty"`
+	Priority    int    `json:"priority,omitempty"`
+	Weight      int    `json:"weight,omitempty"`
+}
+
+// parsePositiveWeight 把数字或字符串权重解析为正整数，无效值返回 0。
+func parsePositiveWeight(raw any) int {
+	switch value := raw.(type) {
+	case int:
+		if value > 0 {
+			return value
+		}
+	case int64:
+		if value > 0 {
+			return int(value)
+		}
+	case float64:
+		if value >= 1 && value == float64(int(value)) {
+			return int(value)
+		}
+	case string:
+		if parsed, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && parsed > 0 {
+			return parsed
+		}
+	}
+	return 0
+}
+
+// parseCredentialWeight 从凭证 JSON 或 metadata 中读取正整数权重，默认返回 1。
+func parseCredentialWeight(data map[string]any) int {
+	if weight := parsePositiveWeight(data["weight"]); weight > 0 {
+		return weight
+	}
+	if meta, ok := data["metadata"].(map[string]any); ok {
+		if weight := parsePositiveWeight(meta["weight"]); weight > 0 {
+			return weight
+		}
+	}
+	return 1
 }
 
 // loadCredentials 从 CPA 读取所有可用于网页生图的 Codex OAuth 凭证。
@@ -53,6 +92,8 @@ func loadCredentials(minValidity time.Duration) ([]helperCredential, error) {
 			AccessToken: strings.TrimSpace(token),
 			Email:       entry.Email,
 			ProxyURL:    strings.TrimSpace(proxyURL),
+			Priority:    entry.Priority,
+			Weight:      parseCredentialWeight(data),
 		})
 	}
 	if len(credentials) == 0 {
